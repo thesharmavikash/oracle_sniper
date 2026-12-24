@@ -294,6 +294,7 @@ def run():
         attempt += 1
         wait = RETRY_INTERVAL
         limit_hits = 0
+        outcomes = []
 
         for ocpus, mem in SHAPE_CONFIGS:
             size = f"{ocpus:g} OCPU/{mem:g} GB" if IS_FLEX else "fixed size"
@@ -318,15 +319,18 @@ def run():
             except oci.exceptions.ServiceError as err:
                 if is_capacity_error(err):
                     log(f"#{attempt} {size}: out of capacity")
+                    outcomes.append(f"{size}: out of capacity")
                     time.sleep(3)
                     continue
                 if err.status == 429:
                     log(f"#{attempt} rate limited (429) - backing off")
+                    outcomes.append(f"{size}: rate limited (HTTP 429)")
                     wait = RETRY_INTERVAL * 3
                     break
                 if err.code == "LimitExceeded" or "limit" in (err.message or "").lower():
                     # Quota partly used elsewhere? A smaller size may still fit.
                     log(f"#{attempt} {size}: service limit exceeded")
+                    outcomes.append(f"{size}: service limit exceeded")
                     limit_hits += 1
                     if limit_hits == len(SHAPE_CONFIGS):
                         send_email(
@@ -337,6 +341,13 @@ def run():
                         set_github_output("done", "true")
                         return
                     continue
+                send_email(
+                    f"OCI retry #{attempt}: launch not confirmed",
+                    f"Region: {OCI_CONFIG['region']}\n"
+                    f"Size: {size}\n"
+                    f"Oracle returned HTTP {err.status} ({err.code}).\n"
+                    "Check the GitHub Actions log before retrying.",
+                )
                 raise
 
             mask(inst.id)
@@ -344,6 +355,7 @@ def run():
             state = wait_until_running(compute, inst.id)
             if state in ("TERMINATED", "TERMINATING"):
                 log(f"Instance went to {state} (capacity reclaimed). Retrying.")
+                outcomes.append(f"{size}: instance went to {state}")
                 continue
 
             ip = public_ip_of(compute, network, inst.id)
@@ -365,6 +377,15 @@ def run():
             )
             set_github_output("done", "true")
             return
+
+        # Send one status email per unsuccessful retry cycle (not one per size).
+        send_email(
+            f"OCI retry #{attempt}: VPS not obtained",
+            f"Region: {OCI_CONFIG['region']}\n"
+            + "\n".join(outcomes)
+            + f"\n\nNo VPS obtained during this cycle."
+              f" Retry delay: {wait} seconds (if time remains).",
+        )
 
         if time.time() + wait > deadline:
             log(f"No capacity this run ({attempt} attempt(s)). Next scheduled run will retry.")
